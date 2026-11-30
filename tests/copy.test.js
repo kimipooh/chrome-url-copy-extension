@@ -8,7 +8,7 @@ const offscreen=fs.readFileSync('offscreen.js','utf8');
 const tick=()=>new Promise(r=>setImmediate(r));
 const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
 function setup(o={}) {
-  const c={create:0,inject:0,messages:[],badges:[],titles:[],writes:0,removed:0,errors:[],menus:[]},listeners={},timers=[];
+  const c={create:0,inject:0,messages:[],badges:[],titles:[],writes:0,removed:0,errors:[],warnings:[],menus:[]},listeners={},timers=[];
   let exists=!!o.exists,off;
   const chrome={
     runtime:{
@@ -28,7 +28,22 @@ function setup(o={}) {
     scripting:{executeScript:async a=>{c.inject++;return o.inject?o.inject(a):[{result:{text:'題名\nhttps://example.com/'}}];}},
     offscreen:{Reason:{CLIPBOARD:'CLIPBOARD'},createDocument:async a=>{c.create++;assert.equal(a.reasons[0],'CLIPBOARD');if(o.create)await o.create(c.create,()=>exists=true);exists=true;}}
   };
-  const ctx=vm.createContext({chrome,URL,crypto:{randomUUID},console:{error:(...a)=>c.errors.push(a),warn(){}},setTimeout:f=>{timers.push(f);return f;},clearTimeout:f=>{const i=timers.indexOf(f);if(i>=0)timers.splice(i,1);}});
+  const ctx = vm.createContext({
+    chrome, URL, Error, crypto: {randomUUID},
+    console: {
+      error: (...args) => c.errors.push(args),
+      warn: (...args) => c.warnings.push(args)
+    },
+    setTimeout: (callback, delay) => {
+      assert.equal(delay, 4000);
+      timers.push(callback);
+      return callback;
+    },
+    clearTimeout: callback => {
+      const index = timers.indexOf(callback);
+      if (index >= 0) timers.splice(index, 1);
+    }
+  });
   vm.runInContext(source,ctx);
   vm.runInNewContext(offscreen,{chrome:{runtime:{onMessage:{addListener:f=>off=f},sendMessage:chrome.runtime.sendMessage}},document:{
     createElement:()=>({select(){},remove(){c.removed++;}}),body:{appendChild(){}},
@@ -49,7 +64,9 @@ test('同時2要求は作成1回・作成完了前は送信しない',async()=>{
   assert.equal(h.c.create,1);assert.equal(h.c.messages.length,0);d.resolve();await Promise.all([a,b]);assert.equal(h.c.messages.length,1);
 });
 test('作成失敗後に再試行成功',async()=>{
-  const h=setup({create:n=>{if(n===1)throw Error('create failed');}});await h.run();assert.equal(h.c.badges.at(-1),'!');await h.run();assert.equal(h.c.create,2);assert.equal(h.c.badges.at(-1),'OK');
+  const h=setup({create:n=>{if(n===1)throw Error('create failed');}});await h.run();assert.equal(h.c.badges.at(-1),'!');
+  assert.deepEqual(h.c.errors,[['コピーに失敗しました:','create failed']]);
+  await h.run();assert.equal(h.c.create,2);assert.equal(h.c.badges.at(-1),'OK');
 });
 test('作成エラー後、既存ドキュメントを再確認して利用',async()=>{
   const h=setup({create:(n,exists)=>{exists();throw Error('already exists');}});await h.run();assert.equal(h.c.badges.at(-1),'OK');
@@ -69,17 +86,59 @@ for(const mode of ['false','throw'])test('execCommand '+mode+' は失敗応答�
   await h.run();assert.equal(h.c.removed,1);assert.equal(h.c.badges.at(-1),'!');assert.ok(!h.c.badges.includes('OK'));assert.match(h.c.titles.at(-1),/コピー失敗/);
   fail=false;await h.run();assert.equal(h.c.badges.at(-1),'OK');assert.equal(h.c.removed,2);
 });
-for(const mode of ['inject','missing','invalid','message','no-response','copy-response'])test(mode+' 失敗捕捉・次回成功',async()=>{
+for(const [mode,detail] of [
+  ['inject','injection denied'],
+  ['missing','ページからコピー文字列を取得できませんでした'],
+  ['invalid','ページからコピー文字列を取得できませんでした'],
+  ['message','send failed'],
+  ['no-response','コピーの成功応答がありません'],
+  ['copy-response','copy denied']
+])test(mode+' 失敗捕捉・次回成功',async()=>{
   let fail=true;const o={};
   if(['inject','missing','invalid'].includes(mode))o.inject=()=>{if(!fail)return [{result:{text:'ok'}}];if(mode==='inject')throw Error('injection denied');return mode==='missing'?[]:[{result:{text:42}}];};
   else o.message=()=>{if(!fail)return {success:true};if(mode==='message')throw Error('send failed');return mode==='no-response'?undefined:{success:false,error:'copy denied'};};
-  const h=setup(o);await h.run();assert.equal(h.c.badges.at(-1),'!');assert.match(h.c.titles.at(-1),/コピー失敗/);assert.ok(h.c.errors.length);assert.ok(!h.c.badges.includes('OK'));
+  const h=setup(o);await h.run();assert.equal(h.c.badges.at(-1),'!');assert.equal(h.c.titles.at(-1),`コピー失敗: ${detail}`);
+  assert.deepEqual(h.c.errors,[['コピーに失敗しました:',detail]]);assert.ok(!h.c.badges.includes('OK'));
   fail=false;await h.run();assert.equal(h.c.badges.at(-1),'OK');
 });
-test('制限URLと不明URLは注入せず失敗表示',async()=>{
-  for(const url of ['chrome://settings','chrome-extension://x/a','edge://settings','about:blank','view-source:https://example.com','https://chrome.google.com/webstore','https://chrome.google.com/webstore/detail/x','https://chromewebstore.google.com/','',undefined,'invalid']){
-    const h=setup();await h.run({id:1,url});assert.equal(h.c.inject,0);assert.equal(h.c.badges.at(-1),'!');assert.match(h.c.titles.at(-1),/コピー失敗/);
+test('制限URLと不明・不正なURLはログを出さず理由を表示して復元',async()=>{
+  const restricted = 'このページでは拡張機能によるコピーを実行できません';
+  for (const [url, reason] of [
+    ['chrome://newtab/', restricted],
+    ['chrome-extension://x/a', restricted],
+    ['edge://settings', restricted],
+    ['about:blank', restricted],
+    ['view-source:https://example.com', restricted],
+    ['https://chrome.google.com/webstore', restricted],
+    ['https://chrome.google.com/webstore/detail/x', restricted],
+    ['https://chromewebstore.google.com/detail/x', restricted],
+    ['', 'タブのURLが不明です'],
+    [undefined, 'タブのURLが不明です'],
+    ['invalid', 'タブのURLが不正です']
+  ]) {
+    const h = setup();
+    await h.run({id: 1, url});
+    assert.equal(h.c.inject, 0);
+    assert.equal(h.c.create, 0);
+    assert.deepEqual(h.c.badges, ['C', '!']);
+    assert.equal(h.c.color, '#B3261E');
+    assert.equal(h.c.titles.at(-1), `コピー失敗: ${reason}`);
+    assert.equal(h.timers.length, 1);
+    h.timers.pop()();
+    await tick();
+    assert.deepEqual(h.c.badges, ['C', '!', 'C']);
+    assert.equal(h.c.color, '#111111');
+    assert.equal(h.c.titles.at(-1), h.c.titles[0]);
+    assert.deepEqual(h.c.errors, []);
+    assert.deepEqual(h.c.warnings, []);
   }
+});
+test('Chromeの注入拒否はエラー原文を記録する',async()=>{
+  const detail = 'Frame with ID 0 is showing error page';
+  const h = setup({inject: () => { throw new Error(detail); }});
+  await h.run();
+  assert.deepEqual(h.c.errors, [['コピーに失敗しました:', detail]]);
+  assert.equal(h.c.titles.at(-1), `コピー失敗: ${detail}`);
 });
 test('SW停止でタイマーを失っても次回開始時に既定表示',async()=>{
   const h=setup();await h.run();h.timers.length=0;await h.run();assert.deepEqual(h.c.badges,['C','OK','C','OK']);

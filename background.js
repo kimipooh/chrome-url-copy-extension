@@ -93,6 +93,8 @@ async function ensureOffscreenDocument() {
   }
 }
 
+class RestrictedPageError extends Error {}
+
 function restrictedReason(tab) {
   if (!tab || !Number.isInteger(tab.id) || !tab.url) return "タブのURLが不明です";
   try {
@@ -115,7 +117,7 @@ async function executeCopy(tab, targetLang) {
     // SW停止で復元タイマーが失われた場合も、次回開始時には既定表示に戻す。
     await updateFeedback(requestId);
     const reason = restrictedReason(tab);
-    if (reason) throw new Error(reason);
+    if (reason) throw new RestrictedPageError(reason);
     const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: mainProcessInPage,
@@ -136,7 +138,9 @@ async function executeCopy(tab, targetLang) {
   } catch (error) {
     if (requestId !== latestRequestId) return;
     const detail = error instanceof Error ? error.message : String(error);
-    console.error("コピーに失敗しました:", detail);
+    if (!(error instanceof RestrictedPageError)) {
+      console.error("コピーに失敗しました:", detail);
+    }
     try {
       await updateFeedback(requestId, "!", "#B3261E", `コピー失敗: ${detail}`);
     } catch (displayError) {

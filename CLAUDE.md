@@ -49,7 +49,7 @@ Chrome拡張機能（Manifest V3）。現在のタブのタイトルとデコー
 - Offscreen作成Promiseを共有し、失敗時にリセット。既存確認はSW再起動後も `runtime.getContexts` で行う。
 - 要求IDはSWごとの連番ではなくUUIDとし、古い要求の書き込み・表示を破棄。Offscreen側も書き込み直前にSWへ最新要求か確認する。
 - クリップボードが全体共有のためバッジも全体表示。表示APIは直列化し、SW停止でタイマーを失っても次回開始時に既定表示へ戻す。
-- 内部ページ、新旧Chrome Web Store、不明URLは注入せず失敗表示。注入失敗（file権限なし等）も捕捉する。
+- `restrictedReason` が拒否する内部ページ、新旧Chrome Web Store、不明・不正なURLでは、注入せず理由を表示し、拒否自体はエラーや警告に記録しない。注入時にChromeが返した失敗（file権限なし等）は、元のメッセージをエラーに記録する。
 - Google Supportの言語指定取得はAbortControllerで5秒のタイムアウト、HTTP成否確認、h1のtextContent取得を行い、失敗時は既存タイトル抽出へ戻る。
 - テストは `node --test tests/`（chrome APIとDOMのモック）。実ブラウザーのクリップボード書き込み検証とは区別する。
 
